@@ -92,7 +92,7 @@ function installMocks({ hardcoverBooks }) {
         if (query.includes('SearchByISBN')) return data({ editions: [{ book: { id: bookIdByIsbn[variables.isbn], title: 'x', users_count: 1 } }] });
         if (query.includes('SearchBooks')) return data({ books: [] });
         if (query.includes('AddUserBook')) {
-            calls.push({ add: variables.book_id, status: variables.status_id });
+            calls.push({ add: variables.book_id, status: variables.status_id, rating: variables.rating });
             if (variables.book_id === 22 && variables.status_id === 3) return data({ insert_user_book: { id: null, error: 'Uniqueness violation' } });
             return data({ insert_user_book: { id: 9000 + variables.book_id, error: null } });
         }
@@ -124,10 +124,11 @@ test('engine syncs Read and Currently Reading shelves, promoting a finished book
 
         // Read shelf is processed oldest first: B (older read date) then A
         const adds = calls.filter(c => c.add);
+        // Unrated books (Goodreads "0") are sent with no rating; Hardcover rejects 0
         assert.deepEqual(adds, [
-            { add: 22, status: 3 },   // B: uniqueness violation -> promoted
-            { add: 11, status: 3 },   // A: new
-            { add: 33, status: 2 }    // C: currently reading
+            { add: 22, status: 3, rating: null },  // B: uniqueness violation -> promoted
+            { add: 11, status: 3, rating: 4 },      // A: new
+            { add: 33, status: 2, rating: null }   // C: currently reading
         ]);
         assert.deepEqual(calls.find(c => c.markRead).markRead, { id: 777, object: { status_id: 3 } });
 

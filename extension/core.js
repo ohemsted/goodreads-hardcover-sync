@@ -520,7 +520,9 @@ export class SyncEngine {
 
     async addBookToHardcover(bookId, rating, statusId = 3) {
         const mutation = `mutation AddUserBook($book_id: Int!, $rating: numeric, $status_id: Int!) { insert_user_book(object: { book_id: $book_id, status_id: $status_id, rating: $rating }) { id error } }`;
-        const res = await this.graphqlQuery(mutation, { book_id: bookId, rating: rating ? parseInt(rating) : null, status_id: statusId });
+        // Goodreads reports "no rating" as 0, which Hardcover rejects (minimum 0.5)
+        const stars = parseInt(rating);
+        const res = await this.graphqlQuery(mutation, { book_id: bookId, rating: stars > 0 ? stars : null, status_id: statusId });
 
         const data = res.data.insert_user_book;
         if (data && data.error) {
