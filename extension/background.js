@@ -2,8 +2,8 @@ import { SyncEngine, Utils } from './core.js';
 
 // --- Constants & State ---
 let HC_TOKEN = null;
-let RSS_URL = null;
 let isChecking = false;
+let isSyncing = false;
 let lastCheckTime = 0;
 const CHECK_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
 
@@ -21,8 +21,21 @@ const CHECK_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.action === "START_SYNC") {
         // Force run (ignoring cooldown)
-        runSync(sender.tab.id, false); 
+        runSync(sender.tab.id, false);
     }
+});
+
+// 3. Browser start: sync the Goodreads shelves using the signed-in session.
+// (onStartup fires when Chrome launches with this profile, not on install/update.)
+chrome.runtime.onStartup.addListener(async () => {
+    console.log("Chrome started. Running Goodreads sync...");
+    await loadCredentials();
+    if (!HC_TOKEN) await discoverHardcoverToken();
+    if (!HC_TOKEN) {
+        await recordSyncOutcome({ ok: false, error: "Hardcover login required (sign in to hardcover.app, then open the extension)." });
+        return;
+    }
+    await runSync(null, false);
 });
 
 // --- Core Logic ---
@@ -55,36 +68,35 @@ async function discoverHardcoverToken() {
     return null;
 }
 
-async function discoverGoodreadsRSS() {
-    console.log("Auto-discovering Goodreads RSS...");
+// Checks the signed-in Goodreads session by loading a one-book shelf page.
+async function checkGoodreadsSession() {
     try {
-        const response = await fetch("https://www.goodreads.com/review/list?shelf=read", { credentials: 'include' });
-        
-        if (response.url.includes("user/sign_in")) {
-            console.warn("Goodreads Login Required");
-            return { success: false, reason: "Login Required" };
-        }
-        
+        const response = await fetch("https://www.goodreads.com/review/list?shelf=read&per_page=1", { credentials: 'include' });
         const html = await response.text();
-        const rssUrl = Utils.findRssLink(html);
-        
-        if (rssUrl) {
-            let finalUrl = rssUrl;
-            if (finalUrl.startsWith('/')) {
-                finalUrl = `https://www.goodreads.com${finalUrl}`;
-            }
 
-            await chrome.storage.local.set({ rss_url: finalUrl });
-            RSS_URL = finalUrl;
-            console.log("Goodreads RSS Discovered!", finalUrl);
-            return { success: true, url: finalUrl };
+        if (Utils.isShelfPage(html)) return { success: true };
+        if (/sign_?in|login/i.test(response.url)) return { success: false, reason: "Login Required" };
+        return { success: false, reason: "Shelf page not recognised (layout changed?)" };
+    } catch (e) {
+        console.error("Goodreads Session Check Failed:", e);
+        return { success: false, reason: `Network Error: ${e.message}` };
+    }
+}
+
+// Remembers how the last real sync went and flags failures on the toolbar icon,
+// since a startup sync has no tab to show a log in.
+async function recordSyncOutcome({ ok, added = 0, error = null }) {
+    try {
+        await chrome.storage.local.set({ last_sync: { time: Date.now(), ok, added, error } });
+        await chrome.action.setBadgeText({ text: ok ? "" : "!" });
+        if (!ok) {
+            await chrome.action.setBadgeBackgroundColor({ color: "#ef4444" });
+            await chrome.action.setTitle({ title: `Goodreads Sync failed: ${error}` });
         } else {
-            console.warn("Goodreads RSS Link Not Found in HTML");
-            return { success: false, reason: "RSS Link Not Found (Parse Error)" };
+            await chrome.action.setTitle({ title: "Goodreads to Hardcover Sync" });
         }
     } catch (e) {
-        console.error("Goodreads Discovery Failed:", e);
-        return { success: false, reason: `Network Error: ${e.message}` };
+        console.error("Could not record sync outcome:", e);
     }
 }
 
@@ -111,21 +123,19 @@ async function checkAndNotify(tabId) {
         await loadCredentials();
         
         // 2. Auto-Discovery if missing
-        let grStatus = { success: !!RSS_URL };
-        
         if (!HC_TOKEN) await discoverHardcoverToken();
-        if (!RSS_URL) grStatus = await discoverGoodreadsRSS();
+        const grStatus = await checkGoodreadsSession();
 
-        console.log(`Credentials Status: Token: ${!!HC_TOKEN}, RSS: ${!!RSS_URL}`);
-        
-        if (!HC_TOKEN || !RSS_URL) {
+        console.log(`Credentials Status: Token: ${!!HC_TOKEN}, Goodreads: ${grStatus.success}`);
+
+        if (!HC_TOKEN || !grStatus.success) {
             console.warn("Credentials still missing after auto-discovery. Prompting user.");
             try {
                 chrome.tabs.sendMessage(tabId, {
                     action: 'SHOW_SETUP_REQUIRED',
-                    data: { 
+                    data: {
                         missingHardcover: !HC_TOKEN,
-                        missingGoodreads: !RSS_URL,
+                        missingGoodreads: !grStatus.success,
                         goodreadsError: grStatus.reason || "Unknown"
                     }
                 });
@@ -162,23 +172,28 @@ async function checkAndNotify(tabId) {
 }
 
 async function loadCredentials() {
-    const storage = await chrome.storage.local.get(['hc_token', 'rss_url']);
+    const storage = await chrome.storage.local.get(['hc_token']);
     if (storage.hc_token) HC_TOKEN = storage.hc_token;
-    if (storage.rss_url) RSS_URL = storage.rss_url;
+    // The RSS URL stored by earlier versions is no longer used.
+    chrome.storage.local.remove('rss_url');
 }
 
 // --- Sync Engine Adapter ---
 
 async function runSync(tabId, isDryRun) {
-    try {
-        if (!HC_TOKEN || !RSS_URL) {
-            console.error("Missing credentials for sync.");
-            return 0;
-        }
+    if (!HC_TOKEN) {
+        console.error("Missing credentials for sync.");
+        return 0;
+    }
+    if (isSyncing) {
+        console.log("A sync is already running. Skipping.");
+        return 0;
+    }
+    isSyncing = true;
 
+    try {
         const engine = new SyncEngine({
             hcToken: HC_TOKEN,
-            rssUrl: RSS_URL,
             isDryRun: isDryRun,
             limit: 10, // Reduced to 10 as requested
             onLog: (msg, type) => {
@@ -200,21 +215,30 @@ async function runSync(tabId, isDryRun) {
 
         const results = await engine.run();
 
-        if (!isDryRun && tabId) {
-            chrome.tabs.sendMessage(tabId, { action: 'SYNC_COMPLETE' }).catch(() => {});
+        if (!isDryRun) {
+            const failed = results.errors.length > 0;
+            await recordSyncOutcome({
+                ok: !failed,
+                added: results.newBooks,
+                error: failed ? `Could not add: ${results.errors.join("; ")}` : null
+            });
+            if (tabId) chrome.tabs.sendMessage(tabId, { action: 'SYNC_COMPLETE' }).catch(() => {});
         }
 
         return results.newBooks;
 
     } catch (e) {
         console.error("Sync Critical Error:", e);
+        if (!isDryRun) await recordSyncOutcome({ ok: false, error: e.message });
         if (tabId && !isDryRun) {
-             chrome.tabs.sendMessage(tabId, { 
-                 action: 'UPDATE_LOG', 
-                 message: `Critical Error: ${e.message}`, 
-                 type: 'error' 
+             chrome.tabs.sendMessage(tabId, {
+                 action: 'UPDATE_LOG',
+                 message: `Critical Error: ${e.message}`,
+                 type: 'error'
              }).catch(() => {});
         }
         return 0;
+    } finally {
+        isSyncing = false;
     }
 }

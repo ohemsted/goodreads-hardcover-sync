@@ -47,49 +47,107 @@ export const Utils = {
         return matrix[b.length][a.length];
     },
 
-    // XML Parser (Regex based for cross-platform compatibility)
-    parseRSS: (xmlText) => {
-        const entries = [];
-        const itemRegex = /<item>([\s\S]*?)<\/item>/g;
-        let itemMatch;
-        
-        while ((itemMatch = itemRegex.exec(xmlText)) !== null) {
-            const itemContent = itemMatch[1];
-            
-            const getTag = (tag) => {
-                const tagRegex = new RegExp(`<${tag}.*?>([\\s\\S]*?)<\/${tag}>`);
-                const match = tagRegex.exec(itemContent);
-                return match ? match[1].replace(/<!\[CDATA\[(.*?)\]\]>/g, '$1').trim() : null;
-            };
+    // --- Goodreads shelf page (/review/list) ---
+    //
+    // The signed-in shelf page is server-rendered: one <tr id="review_N"> per book,
+    // with a <td class="field NAME"> per column. Hidden columns (isbn13, date
+    // started, ...) are still present in the HTML with style="display: none".
+    // Regex based on purpose: the extension's service worker has no DOMParser.
 
-            entries.push({
-                title: getTag("title"),
-                author_name: getTag("author_name"),
-                isbn: getTag("isbn"),
-                isbn13: getTag("isbn13"),
-                user_rating: getTag("user_rating"),
-                user_read_at: getTag("user_read_at"),
-                user_date_added: getTag("user_date_added"),
-                book_id: getTag("book_id")
-            });
-        }
-        return entries;
+    // True when the HTML is a rendered shelf page (an empty shelf still has the
+    // table). False for the sign-in page or if Goodreads changes the layout.
+    isShelfPage: (html) => /<table[^>]*\bid="books"/.test(html),
+
+    decodeEntities: (str) => {
+        const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+        return str.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+            if (e[0] === '#') {
+                const code = e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+                try { return String.fromCodePoint(code); } catch { return m; }
+            }
+            return named[e.toLowerCase()] ?? m;
+        });
     },
 
-    findRssLink: (html) => {
-        // Find URL containing "/review/list_rss/" inside quotes
-        // Matches: href="/review/list_rss/..." or "https://www.goodreads.com/review/list_rss/..."
-        // Captures the content inside the quotes
-        const regex = /["']([^"']*?\/review\/list_rss\/[^"']*?)["']/i;
-        const match = regex.exec(html);
-        return match ? match[1] : null;
+    // "Nov 16, 2026" -> "2026-11-16", "Jul 2026" -> "2026-07-01" (Goodreads lets
+    // you record a month only). Built from the parts so there is no timezone shift.
+    parseShelfDate: (str) => {
+        if (!str) return null;
+        const months = { jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06', jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12' };
+        const s = str.trim();
+        let m = /^([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})$/.exec(s);
+        if (m && months[m[1].toLowerCase()]) return `${m[3]}-${months[m[1].toLowerCase()]}-${m[2].padStart(2, '0')}`;
+        m = /^([A-Za-z]{3})[a-z]*\.?\s+(\d{4})$/.exec(s);
+        if (m && months[m[1].toLowerCase()]) return `${m[2]}-${months[m[1].toLowerCase()]}-01`;
+        return null;
+    },
+
+    /**
+     * Parses one page of a shelf. Returns entries in page order, shaped like the
+     * old RSS entries (title, author_name, isbn, isbn13, user_rating,
+     * user_read_at, user_date_added, book_id) plus user_date_started.
+     */
+    parseShelfPage: (html) => {
+        const text = (fragment) => Utils.decodeEntities(
+            fragment.replace(/<label>[\s\S]*?<\/label>/g, '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
+        );
+        const entries = [];
+        const rows = html.split(/(?=<tr id="review_\d+")/).filter(r => r.startsWith('<tr id="review_'));
+
+        for (const row of rows) {
+            const cell = (name) => {
+                const m = new RegExp(`<td class="field ${name}"[^>]*>([\\s\\S]*?)</td>`).exec(row);
+                return m ? m[1] : '';
+            };
+            const span = (fragment, cls) => {
+                const m = new RegExp(`<span class="${cls}">([^<]*)</span>`).exec(fragment);
+                return m ? Utils.decodeEntities(m[1].trim()) : null;
+            };
+
+            const titleCell = cell('title');
+            const titleLink = /<a [^>]*>([\s\S]*?)<\/a>/.exec(titleCell);
+            const bookId = /href="\/book\/show\/(\d+)/.exec(titleCell);
+
+            // Shelf pages list authors as "Last, First"; the matching code expects "First Last".
+            let author = null;
+            const authorLink = /<a [^>]*>([\s\S]*?)<\/a>/.exec(cell('author'));
+            if (authorLink) {
+                author = text(authorLink[1]);
+                const flipped = /^([^,]+),\s*([^,]+)$/.exec(author);
+                if (flipped) author = `${flipped[2]} ${flipped[1]}`;
+            }
+
+            const isbn = text(cell('isbn')).replace(/[="\s]/g, '');
+            const isbn13 = text(cell('isbn13')).replace(/[="\s]/g, '');
+            const rating = /\[\s*(\d) of 5 stars/.exec(cell('rating'));
+
+            entries.push({
+                title: titleLink ? text(titleLink[1]) : null,
+                author_name: author,
+                isbn: isbn || null,
+                isbn13: isbn13 || null,
+                user_rating: rating ? rating[1] : "0",
+                user_read_at: span(cell('date_read'), 'date_read_value'),
+                user_date_started: span(cell('date_started'), 'date_started_value'),
+                user_date_added: text(cell('date_added')) || null,
+                book_id: bookId ? bookId[1] : null
+            });
+        }
+        return entries.filter(e => e.title);
     }
 };
 
+// Goodreads shelves to sync, with the Hardcover status each maps to.
+// Hardcover status ids: 1 = Want to Read, 2 = Currently Reading, 3 = Read.
+export const SHELVES = [
+    { name: 'read', statusId: 3, sort: 'date_read' },
+    { name: 'currently-reading', statusId: 2, sort: 'date_added' }
+];
+
 export class SyncEngine {
-    constructor({ hcToken, rssUrl, isDryRun = false, limit = 20, onLog = () => {} }) {
+    constructor({ hcToken, shelves = SHELVES, isDryRun = false, limit = 20, onLog = () => {} }) {
         this.hcToken = hcToken;
-        this.rssUrl = rssUrl;
+        this.shelves = shelves;
         this.isDryRun = isDryRun;
         this.limit = limit;
         this.onLog = onLog;
@@ -110,35 +168,41 @@ export class SyncEngine {
 
     async run() {
         try {
-            if (!this.hcToken || !this.rssUrl) {
+            if (!this.hcToken) {
                 this.log("Missing credentials.", "error");
                 return this.results;
             }
 
-            // 1. Fetch RSS
-            this.log("Fetching RSS Feed...", "info");
-            const res = await fetch(this.rssUrl);
-            const text = await res.text();
-            const entries = Utils.parseRSS(text);
-            
-            if (entries.length === 0) {
-                this.log("No entries found in RSS.", "warn");
+            // 1. Fetch Goodreads shelves (signed-in session)
+            // Use configured limit or default to 20 (per shelf). If 0, use all.
+            const limitVal = (this.limit === 0) ? Infinity : (this.limit || 20);
+            const processList = [];
+            for (const shelf of this.shelves) {
+                this.log(`Fetching Goodreads '${shelf.name}' shelf...`, "info");
+                const shelfEntries = await this.fetchShelf(shelf, limitVal);
+                // Oldest first, so books land in Hardcover in the order they were read
+                shelfEntries.reverse().forEach(e => processList.push({ ...e, statusId: shelf.statusId }));
+            }
+
+            if (processList.length === 0) {
+                this.log("No books found on the Goodreads shelves.", "warn");
                 return this.results;
             }
 
             // 2. Fetch Library
             this.log("Fetching Hardcover Library...", "info");
-            const { bookIds, existingIsbns, existingTitles } = await this.getHardcoverLibraryIds();
-            this.log(`Library loaded. ${bookIds.size} books.`, "info");
+            const library = await this.getHardcoverLibraryIds();
+            this.log(`Library loaded. ${library.all.bookIds.size} books.`, "info");
 
             // 3. Compare
-            // Use configured limit or default to 20. If 0, use all.
-            const limitVal = (this.limit === 0) ? entries.length : (this.limit || 20);
-            const processList = entries.slice(0, limitVal).reverse();
-            
-            this.log(`Processing ${processList.length} recent books... (Limit: ${this.limit === 0 ? 'ALL' : limitVal})`, "info");
+            this.log(`Processing ${processList.length} recent books... (Limit: ${this.limit === 0 ? 'ALL' : limitVal} per shelf)`, "info");
 
             for (const entry of processList) {
+                // Read books are only compared against what is already Read; a book
+                // that is on Hardcover under another status still needs promoting.
+                // Currently-reading books are skipped if the book is in any status.
+                const { bookIds, existingIsbns, existingTitles } = entry.statusId === 3 ? library.read : library.all;
+
                 // --- A. Cache Check ---
                 if (entry.isbn13 && existingIsbns.has(entry.isbn13)) {
                     this.log(`[Skip] '${entry.title}' (ISBN Cache Hit)`, 'debug');
@@ -193,24 +257,25 @@ export class SyncEngine {
 
                 // REAL RUN
                 try {
-                    const userBookId = await this.addBookToHardcover(bookId, entry.user_rating, entry.user_read_at);
+                    const userBookId = await this.addBookToHardcover(bookId, entry.user_rating, entry.statusId);
                     if (userBookId) {
                         bookIds.add(bookId);
                         this.results.newBooks++;
                         this.results.added.push({ title: entry.title, id: bookId });
                         this.log(`✅ Added: ${entry.title}`, 'success');
 
-                        // Handle Date
+                        // Handle Date (Read books only)
                         // Logic: Prefer 'user_read_at'. Fallback to 'user_date_added' if missing.
-                        const rawDate = entry.user_read_at || entry.user_date_added;
-                        
+                        const rawDate = entry.statusId === 3 ? (entry.user_read_at || entry.user_date_added) : null;
+
                         if (rawDate) {
                             this.log(`Received Date: '${rawDate}' (Source: ${entry.user_read_at ? 'Read At' : 'Date Added'})`, 'debug');
-                            let dateStr = null;
-                            
-                            // Strategy 1: Try to capture "DD Mon YYYY" directly from standard RSS format
+                            // Strategy 0: shelf page format, "Nov 16, 2026" (or "Nov 2026")
+                            let dateStr = Utils.parseShelfDate(rawDate);
+
+                            // Strategy 1: Try to capture "DD Mon YYYY" directly (legacy RSS format)
                             // Example: "Sat, 20 Jan 2024..."
-                            const match = rawDate.match(/(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})/);
+                            const match = dateStr ? null : rawDate.match(/(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})/);
                             if (match) {
                                 const [_, day, monthStr, year] = match;
                                 // Convert Month "Jan" -> "01"
@@ -236,7 +301,7 @@ export class SyncEngine {
                             } else {
                                 this.log(`Could not parse date: '${rawDate}'`, 'warn');
                             }
-                        } else {
+                        } else if (entry.statusId === 3) {
                             this.log(`No date found for '${entry.title}' (read_at and date_added both empty)`, 'warn');
                         }
                     } else {
@@ -257,6 +322,48 @@ export class SyncEngine {
         } catch (e) {
             this.log(`Sync Critical Error: ${e.message}`, 'error');
             throw e;
+        }
+    }
+
+    // --- Goodreads ---
+
+    /**
+     * Fetches a shelf from the signed-in Goodreads session, newest first, following
+     * pagination until `max` entries are collected or the shelf runs out.
+     */
+    async fetchShelf(shelf, max = Infinity) {
+        const perPage = 100;
+        const entries = [];
+
+        for (let page = 1; page <= 50 && entries.length < max; page++) {
+            const url = `https://www.goodreads.com/review/list?shelf=${shelf.name}&per_page=${perPage}&sort=${shelf.sort}&order=d&page=${page}`;
+            const res = await this.fetchGoodreads(url);
+            const html = await res.text();
+
+            if (!Utils.isShelfPage(html)) {
+                if (/sign_?in|login/i.test(res.url)) throw new Error("Goodreads login required (sign in to goodreads.com in Chrome).");
+                throw new Error(`Unrecognised Goodreads shelf page for '${shelf.name}' (the page layout may have changed).`);
+            }
+
+            const pageEntries = Utils.parseShelfPage(html);
+            entries.push(...pageEntries);
+            if (pageEntries.length < perPage) break;
+        }
+        return entries.slice(0, max);
+    }
+
+    // Chrome can start before the network is up, so retry transient failures.
+    async fetchGoodreads(url, attempts = 3) {
+        for (let i = 1; ; i++) {
+            try {
+                const res = await fetch(url, { credentials: 'include' });
+                if (res.ok) return res;
+                throw new Error(`Goodreads responded ${res.status}`);
+            } catch (e) {
+                if (i >= attempts) throw e;
+                this.log(`Goodreads fetch failed (${e.message}). Retrying in 5s...`, 'warn');
+                await new Promise(r => setTimeout(r, 5000));
+            }
         }
     }
 
@@ -304,22 +411,25 @@ export class SyncEngine {
     }
 
     async getHardcoverLibraryIds() {
-        const query = `query GetMyBooks { me { user_books(where: {status_id: {_eq: 3}}) { book { id title editions { isbn_10 isbn_13 } } } } }`;
+        const query = `query GetMyBooks { me { user_books { status_id book { id title editions { isbn_10 isbn_13 } } } } }`;
         const res = await this.graphqlQuery(query);
-        const bookIds = new Set();
-        const existingIsbns = new Set();
-        const existingTitles = new Set();
-        
+        const newSets = () => ({ bookIds: new Set(), existingIsbns: new Set(), existingTitles: new Set() });
+        const read = newSets();   // status 3 only (what Read shelf entries are compared against)
+        const all = newSets();    // every status
+
         const userBooks = res.data.me?.[0]?.user_books || [];
         userBooks.forEach(ub => {
-            bookIds.add(ub.book.id);
-            existingTitles.add(ub.book.title.trim().toLowerCase());
-            if (ub.book.editions) ub.book.editions.forEach(ed => {
-                if (ed.isbn_10) existingIsbns.add(ed.isbn_10);
-                if (ed.isbn_13) existingIsbns.add(ed.isbn_13);
+            const targets = ub.status_id === 3 ? [all, read] : [all];
+            targets.forEach(t => {
+                t.bookIds.add(ub.book.id);
+                t.existingTitles.add(ub.book.title.trim().toLowerCase());
+                if (ub.book.editions) ub.book.editions.forEach(ed => {
+                    if (ed.isbn_10) t.existingIsbns.add(ed.isbn_10);
+                    if (ed.isbn_13) t.existingIsbns.add(ed.isbn_13);
+                });
             });
         });
-        return { bookIds, existingIsbns, existingTitles };
+        return { read, all };
     }
 
     async searchHardcoverBookId(title, author, isbn) {
@@ -358,13 +468,19 @@ export class SyncEngine {
         return finalist.length ? finalist[0].id : null;
     }
 
-    async addBookToHardcover(bookId, rating, readAt) {
-        const mutation = `mutation AddUserBook($book_id: Int!, $rating: numeric) { insert_user_book(object: { book_id: $book_id, status_id: 3, rating: $rating }) { id error } }`;
-        const res = await this.graphqlQuery(mutation, { book_id: bookId, rating: rating ? parseInt(rating) : null });
-        
+    async addBookToHardcover(bookId, rating, statusId = 3) {
+        const mutation = `mutation AddUserBook($book_id: Int!, $rating: numeric, $status_id: Int!) { insert_user_book(object: { book_id: $book_id, status_id: $status_id, rating: $rating }) { id error } }`;
+        const res = await this.graphqlQuery(mutation, { book_id: bookId, rating: rating ? parseInt(rating) : null, status_id: statusId });
+
         const data = res.data.insert_user_book;
         if (data && data.error) {
              if (data.error.includes("Uniqueness violation")) {
+                 // Typically a book synced earlier as Currently Reading that has now been
+                 // finished: move the existing entry to Read instead of failing.
+                 if (statusId === 3) {
+                     const promoted = await this.promoteToRead(bookId, rating);
+                     if (promoted) return promoted;
+                 }
                  this.log(`[Duplicate] Book ID ${bookId} already in library (API).`, 'warn');
              } else {
                  this.log(`[API Error] Failed to add book ${bookId}: ${data.error}`, 'error');
@@ -373,6 +489,29 @@ export class SyncEngine {
         }
         
         return data?.id;
+    }
+
+    /**
+     * Moves an existing Hardcover entry (Want to Read / Currently Reading) to Read.
+     * Returns the user_book id, or null if there was nothing to promote.
+     */
+    async promoteToRead(bookId, rating) {
+        const find = `query ExistingUserBook($book_id: Int!) { me { user_books(where: {book_id: {_eq: $book_id}}) { id status_id } } }`;
+        const found = await this.graphqlQuery(find, { book_id: bookId });
+        const existing = found.data.me?.[0]?.user_books?.[0];
+        if (!existing || existing.status_id === 3) return null;
+
+        const mutation = `mutation MarkRead($id: Int!, $object: UserBookUpdateInput!) { update_user_book(id: $id, object: $object) { id error } }`;
+        const object = { status_id: 3 };
+        if (rating && parseInt(rating)) object.rating = parseInt(rating);
+        const res = await this.graphqlQuery(mutation, { id: existing.id, object });
+        const data = res.data.update_user_book;
+        if (!data || data.error) {
+            this.log(`[API Error] Failed to mark book ${bookId} as Read: ${data?.error}`, 'error');
+            return null;
+        }
+        this.log(`[Promoted] Book ID ${bookId} moved to Read.`, 'info');
+        return data.id;
     }
 
     async getReads(userBookId) {
