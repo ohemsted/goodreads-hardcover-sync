@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "sync": "node scripts/sync.js",
+    "test": "node --test \"test/**/*.test.js\"",
     "dedupe-reads": "node scripts/dedupe-reads.js"
   },
   "dependencies": {},

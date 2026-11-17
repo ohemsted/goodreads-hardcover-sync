@@ -28,10 +28,15 @@ The easiest way to use this tool is via the included Chrome Extension. It requir
 
 ### Usage
 1.  Click the **Hardcover Sync** icon in your browser toolbar.
-2.  If you are logged into Goodreads and Hardcover, you will see green **Detected** status lights.
-    *   *Note: If "Not Found", verify you are logged into `goodreads.com` and `hardcover.app` in other tabs.*
+2.  If you are logged into Goodreads and Hardcover, you will see green status lights.
+    *   *Note: If one shows an error, verify you are logged into `goodreads.com` and `hardcover.app` in other tabs.*
 3.  Click **Sync Now**.
-4.  The extension will scan your recent Goodreads "Read" shelf and add any missing books to Hardcover.
+4.  The extension reads your signed-in Goodreads "Read" and "Currently Reading" shelf pages (Goodreads retired its RSS feeds, so no feed URL is needed) and adds any missing books to Hardcover. A book that moves from Currently Reading to Read is updated to Read.
+
+### Automatic sync
+The extension also syncs once every time Chrome starts, using your signed-in Goodreads and Hardcover sessions. If that sync fails (for example you are signed out), the toolbar icon shows a red **!** and the popup shows the reason.
+
+> The Node.js script in Option 2 still relies on the retired RSS feed and no longer works.
 
 ---
 
