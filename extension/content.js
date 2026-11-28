@@ -35,7 +35,7 @@ function createSetupModal(data) {
     if (document.getElementById('hc-sync-modal-overlay')) return;
 
     const missingItems = [];
-    if (data.missingHardcover) missingItems.push("Hardcover Token");
+    if (data.missingHardcover) missingItems.push("Hardcover API key");
     if (data.missingGoodreads) {
         let msg = "Goodreads Connection";
         if (data.goodreadsError) msg += ` (${data.goodreadsError})`;

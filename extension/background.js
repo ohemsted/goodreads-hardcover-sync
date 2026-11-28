@@ -1,4 +1,5 @@
 import { SyncEngine, Utils } from './core.js';
+import { loadToken, describeSyncError } from './hardcover-auth.js';
 
 // --- Constants & State ---
 let HC_TOKEN = null;
@@ -30,43 +31,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 chrome.runtime.onStartup.addListener(async () => {
     console.log("Chrome started. Running Goodreads sync...");
     await loadCredentials();
-    if (!HC_TOKEN) await discoverHardcoverToken();
     if (!HC_TOKEN) {
-        await recordSyncOutcome({ ok: false, error: "Hardcover login required (sign in to hardcover.app, then open the extension)." });
+        await recordSyncOutcome({ ok: false, error: "No Hardcover API key set. Open the extension and add one." });
         return;
     }
     await runSync(null, false);
 });
 
 // --- Core Logic ---
-
-// --- Auto-Discovery Logic ---
-
-async function discoverHardcoverToken() {
-    console.log("Auto-discovering Hardcover token...");
-    try {
-        // Since we are likely ON hardcover.app, this fetch should work if logged in
-        const response = await fetch("https://hardcover.app/account/api", { credentials: 'include' });
-        if (response.url.includes("login")) {
-            console.warn("Hardcover Login Required");
-            return null;
-        }
-
-        const html = await response.text();
-        const match = html.match(/eyJ[a-zA-Z0-9\-_]+\.[a-zA-Z0-9\-_]+\.[a-zA-Z0-9\-_]+/);
-        
-        if (match) {
-            const token = match[0];
-            await chrome.storage.local.set({ hc_token: token });
-            HC_TOKEN = token;
-            console.log("Hardcover Token Discovered!");
-            return token;
-        }
-    } catch (e) {
-        console.error("Hardcover Discovery Failed:", e);
-    }
-    return null;
-}
 
 // Checks the signed-in Goodreads session by loading a one-book shelf page.
 async function checkGoodreadsSession() {
@@ -122,14 +94,13 @@ async function checkAndNotify(tabId) {
         // 1. Credentials
         await loadCredentials();
         
-        // 2. Auto-Discovery if missing
-        if (!HC_TOKEN) await discoverHardcoverToken();
+        // 2. Goodreads session
         const grStatus = await checkGoodreadsSession();
 
         console.log(`Credentials Status: Token: ${!!HC_TOKEN}, Goodreads: ${grStatus.success}`);
 
         if (!HC_TOKEN || !grStatus.success) {
-            console.warn("Credentials still missing after auto-discovery. Prompting user.");
+            console.warn("Credentials missing (Hardcover API key or Goodreads session). Prompting user.");
             try {
                 chrome.tabs.sendMessage(tabId, {
                     action: 'SHOW_SETUP_REQUIRED',
@@ -172,8 +143,7 @@ async function checkAndNotify(tabId) {
 }
 
 async function loadCredentials() {
-    const storage = await chrome.storage.local.get(['hc_token']);
-    if (storage.hc_token) HC_TOKEN = storage.hc_token;
+    HC_TOKEN = await loadToken();
     // The RSS URL stored by earlier versions is no longer used.
     chrome.storage.local.remove('rss_url');
 }
@@ -229,11 +199,11 @@ async function runSync(tabId, isDryRun) {
 
     } catch (e) {
         console.error("Sync Critical Error:", e);
-        if (!isDryRun) await recordSyncOutcome({ ok: false, error: e.message });
+        if (!isDryRun) await recordSyncOutcome({ ok: false, error: describeSyncError(e.message) });
         if (tabId && !isDryRun) {
              chrome.tabs.sendMessage(tabId, {
                  action: 'UPDATE_LOG',
-                 message: `Critical Error: ${e.message}`,
+                 message: `Critical Error: ${describeSyncError(e.message)}`,
                  type: 'error'
              }).catch(() => {});
         }

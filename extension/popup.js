@@ -2,13 +2,22 @@
  * Hardcover Sync Extension Logic
  */
 import { SyncEngine, Utils } from './core.js';
+import {
+    HC_API_KEYS_URL, loadToken, saveToken, normaliseToken, verifyToken,
+    describeSyncError, isAuthError, isScopeError
+} from './hardcover-auth.js';
 
 // DOM Elements
 const btnSync = document.getElementById('btn-sync');
 const statusGoodreads = document.getElementById('status-goodreads');
 const statusHardcover = document.getElementById('status-hardcover');
+const btnChangeKey = document.getElementById('btn-change-key');
+const keyCard = document.getElementById('key-card');
+const keyInput = document.getElementById('hc-key');
+const btnSaveKey = document.getElementById('btn-save-key');
 
 let HC_TOKEN = null;
+let HARDCOVER_OK = false;
 let GOODREADS_OK = false;
 
 // --- Helpers ---
@@ -25,43 +34,116 @@ function log(msg, type='info') {
     }
 }
 
+function setStatus(el, text, isGood) {
+    el.textContent = text;
+    el.className = `status-value ${isGood === null ? 'disconnected' : isGood ? 'connected' : 'error'}`;
+}
+
+function updateSyncButton() {
+    btnSync.disabled = !(HARDCOVER_OK && GOODREADS_OK);
+}
+
+function showKeyForm(show) {
+    keyCard.classList.toggle('hidden', !show);
+    btnChangeKey.classList.toggle('hidden', show || !HARDCOVER_OK);
+    if (show) keyInput.focus();
+}
+
 // --- Initialization ---
 
 document.addEventListener('DOMContentLoaded', async () => {
     log("Initializing...", "debug");
-    
-    // 1. Try to get Credentials from Chrome Storage first
-    const storage = await chrome.storage.local.get(['hc_token', 'last_sync']);
-    if (storage.hc_token) HC_TOKEN = storage.hc_token;
 
-    // 2. Discover Credentials if missing
-    if (!HC_TOKEN) await discoverHardcoverToken();
-    else setStatus(statusHardcover, "Ready", true);
-
-    // The Goodreads session is always checked live (there is no stored URL any more)
-    await checkGoodreadsSession();
-
-    // 3. Enable Sync Button
-    if (HC_TOKEN && GOODREADS_OK) {
-        btnSync.disabled = false;
-    }
-
-    // 4. Show how the last sync (e.g. the automatic one at browser start) went
-    if (storage.last_sync) {
-        const s = storage.last_sync;
-        const when = new Date(s.time).toLocaleString();
-        if (s.ok) log(`Last sync ${when}: added ${s.added} book(s).`, "info");
-        else log(`Last sync ${when} failed: ${s.error}`, "error");
+    // Show how the last sync (e.g. the automatic one at browser start) went
+    const { last_sync } = await chrome.storage.local.get('last_sync');
+    if (last_sync) {
+        const when = new Date(last_sync.time).toLocaleString();
+        if (last_sync.ok) log(`Last sync ${when}: added ${last_sync.added} book(s).`, "info");
+        else log(`Last sync ${when} failed: ${describeSyncError(last_sync.error)}`, "error");
         chrome.action.setBadgeText({ text: "" });
     }
+
+    // The Hardcover key and the Goodreads session are both checked live
+    await Promise.all([checkHardcoverKey(), checkGoodreadsSession()]);
+    updateSyncButton();
 });
+
+// --- Hardcover API key ---
+
+async function checkHardcoverKey() {
+    HC_TOKEN = await loadToken();
+    if (!HC_TOKEN) {
+        HARDCOVER_OK = false;
+        setStatus(statusHardcover, "Not set", false);
+        log("Add a Hardcover API key to start syncing.", "info");
+        showKeyForm(true);
+        return;
+    }
+
+    log("Checking Hardcover API key...", "debug");
+    const result = await verifyToken(HC_TOKEN);
+    applyKeyResult(result);
+    if (!result.ok) log(result.message, "error");
+}
+
+function applyKeyResult(result) {
+    HARDCOVER_OK = result.ok;
+    if (result.ok) {
+        setStatus(statusHardcover, `Connected as ${result.username}`, true);
+        statusHardcover.title = `Connected to Hardcover as ${result.username}`;
+        showKeyForm(false);
+    } else {
+        const label = { invalid: "Expired / invalid", scope: "Missing permissions", network: "Can't reach" }[result.reason] || "Error";
+        setStatus(statusHardcover, label, false);
+        statusHardcover.title = result.message;
+        // A network blip doesn't mean the key is bad, so only ask for a new one otherwise
+        if (result.reason !== 'network') showKeyForm(true);
+    }
+    updateSyncButton();
+}
+
+keyCard.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const token = normaliseToken(keyInput.value);
+    if (!token) {
+        log("Paste an API key first.", "warn");
+        return;
+    }
+
+    btnSaveKey.disabled = true;
+    btnSaveKey.textContent = "Checking...";
+    try {
+        const result = await verifyToken(token);
+        if (!result.ok) {
+            log(result.message, "error");
+            return; // keep whatever key was saved before
+        }
+        await saveToken(token);
+        HC_TOKEN = token;
+        keyInput.value = "";
+        applyKeyResult(result);
+        log(`API key saved. Connected to Hardcover as ${result.username}.`, "success");
+    } finally {
+        btnSaveKey.disabled = false;
+        btnSaveKey.textContent = "Save key";
+    }
+});
+
+btnChangeKey.addEventListener('click', () => showKeyForm(true));
+
+document.getElementById('link-api-keys').addEventListener('click', (event) => {
+    event.preventDefault();
+    chrome.tabs.create({ url: HC_API_KEYS_URL });
+});
+
+// --- Sync ---
 
 btnSync.addEventListener('click', async () => {
     btnSync.disabled = true;
     btnSync.textContent = "Syncing...";
-    
+
     try {
-        if (!HC_TOKEN || !GOODREADS_OK) {
+        if (!HC_TOKEN || !HARDCOVER_OK || !GOODREADS_OK) {
             log("Missing credentials.", "error");
             return;
         }
@@ -85,15 +167,25 @@ btnSync.addEventListener('click', async () => {
         } else {
              log("Sync Complete. No new books to add.", "success");
         }
-        
+        const failed = results.errors.length > 0;
+        await recordSyncOutcome({
+            ok: !failed,
+            added: results.newBooks,
+            error: failed ? `Could not add: ${results.errors.join("; ")}` : null
+        });
+
         btnSync.textContent = "Sync Complete!";
-        
+
     } catch (e) {
-        log(`Sync Failed: ${e.message}`, "error");
+        const message = describeSyncError(e.message);
+        log(`Sync Failed: ${message}`, "error");
+        await recordSyncOutcome({ ok: false, error: e.message });
+        if (isAuthError(e.message)) applyKeyResult({ ok: false, reason: 'invalid', message });
+        else if (isScopeError(e.message)) applyKeyResult({ ok: false, reason: 'scope', message });
         btnSync.textContent = "Sync Failed";
     } finally {
         setTimeout(() => {
-            btnSync.disabled = false;
+            updateSyncButton();
             if (btnSync.textContent === "Sync Complete!" || btnSync.textContent === "Sync Failed") {
                 btnSync.textContent = "Sync Now";
             }
@@ -101,43 +193,13 @@ btnSync.addEventListener('click', async () => {
     }
 });
 
-function setStatus(el, text, isGood) {
-    el.textContent = text;
-    el.className = `status-value ${isGood ? 'connected' : 'error'}`;
+// Keeps the stored outcome current, so an old failure isn't shown after a manual sync works
+async function recordSyncOutcome({ ok, added = 0, error = null }) {
+    await chrome.storage.local.set({ last_sync: { time: Date.now(), ok, added, error } });
+    await chrome.action.setBadgeText({ text: "" });
 }
 
-// --- Credential Discovery ---
-
-async function discoverHardcoverToken() {
-    log("Checking Hardcover session...", "debug");
-    try {
-        const response = await fetch("https://hardcover.app/account/api", { credentials: 'include' });
-        if (response.url.includes("login")) {
-            setStatus(statusHardcover, "Login Required", false);
-            log("Please log in to Hardcover.app in a new tab.", "error");
-            return;
-        }
-
-        const html = await response.text();
-        const match = html.match(/eyJ[a-zA-Z0-9\-_]+\.[a-zA-Z0-9\-_]+\.[a-zA-Z0-9\-_]+/);
-        
-        if (match) {
-            HC_TOKEN = match[0];
-            await chrome.storage.local.set({ hc_token: HC_TOKEN });
-            setStatus(statusHardcover, "Detected", true);
-            log("Reference found for Hardcover Token.", "success");
-            // Enable button if Goodreads is also signed in
-            if (HC_TOKEN && GOODREADS_OK) btnSync.disabled = false;
-        } else {
-            console.log("HTML Preview:", html.substring(0, 500)); 
-            setStatus(statusHardcover, "Not Found", false);
-            log("Could not find API Token on account page.", "error");
-        }
-    } catch (e) {
-        setStatus(statusHardcover, "Error", false);
-        log(`Hardcover Check Error: ${e.message}`, "error");
-    }
-}
+// --- Goodreads session ---
 
 async function checkGoodreadsSession() {
     log("Checking Goodreads session...", "debug");

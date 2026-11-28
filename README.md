@@ -18,7 +18,7 @@ Three tools to sync Kindle reads to Hardcover.app via Goodreads, automatically o
 
 ## Option 1: Chrome Extension
 
-The easiest way to use this tool is via the included Chrome Extension. It requires **Zero Config** because it automatically detects your credentials if you are logged into Goodreads and Hardcover in your browser.
+The easiest way to use this tool is via the included Chrome Extension. It reads Goodreads using your signed-in browser session, and talks to Hardcover with an API key you paste in once.
 
 ### Installation
 1.  Open Chrome and navigate to `chrome://extensions/`.
@@ -26,15 +26,25 @@ The easiest way to use this tool is via the included Chrome Extension. It requir
 3.  Click **Load unpacked** (top left).
 4.  Select the `extension/` folder inside this repository.
 
+### Hardcover API key (one-off setup)
+Hardcover API keys are only shown once, when you create them, so the extension can't pick one up automatically.
+1.  Go to [hardcover.app/account/api](https://hardcover.app/account/api) and click **New API Key**.
+2.  Give it permission to read your library and add books (the `all` scope is simplest), and pick an expiry.
+3.  Copy the key, open the extension popup, paste it into **Hardcover API key** and click **Save key**.
+
+The popup checks the key straight away and shows the Hardcover username it belongs to. When the key expires or Hardcover resets it, the popup says so and asks for a new one. The key is kept in the extension's own storage (`chrome.storage.local`) and is only sent to `api.hardcover.app`.
+
+> Earlier versions scraped a token from the account page. Since Hardcover's API key change, that page only carries the website's 15-minute login token, which the API rejects with `401 invalid_token`. Version 1.1 removes the scraping and clears any scraped token it finds.
+
 ### Usage
 1.  Click the **Hardcover Sync** icon in your browser toolbar.
-2.  If you are logged into Goodreads and Hardcover, you will see green status lights.
-    *   *Note: If one shows an error, verify you are logged into `goodreads.com` and `hardcover.app` in other tabs.*
+2.  If you are logged into Goodreads and your API key is valid, you will see green status lights.
+    *   *Note: If Goodreads shows an error, check you are logged into `goodreads.com` in another tab. If Hardcover shows an error, click **Change** and paste a new API key.*
 3.  Click **Sync Now**.
 4.  The extension reads your signed-in Goodreads "Read" and "Currently Reading" shelf pages (Goodreads retired its RSS feeds, so no feed URL is needed) and adds any missing books to Hardcover. A book that moves from Currently Reading to Read is updated to Read.
 
 ### Automatic sync
-The extension also syncs once every time Chrome starts, using your signed-in Goodreads and Hardcover sessions. If that sync fails (for example you are signed out), the toolbar icon shows a red **!** and the popup shows the reason.
+The extension also syncs once every time Chrome starts, using your signed-in Goodreads session and your Hardcover API key. If that sync fails (for example you are signed out of Goodreads or the key has expired), the toolbar icon shows a red **!** and the popup shows the reason.
 
 > The Node.js script in Option 2 still relies on the retired RSS feed and no longer works.
 
@@ -67,8 +77,8 @@ HARDCOVER_API_TOKEN="your_hardcover_bearer_token"
 - Right-click and **Copy Link Address**.
 
 **2. Hardcover API Token:**
-- Go to [https://hardcover.app/account/api](https://hardcover.app/account/api).
-- Copy your API Token.
+- Go to [https://hardcover.app/account/api](https://hardcover.app/account/api) and click **New API Key**.
+- Give it permission to read your library and add books, then copy the key (it is only shown once).
 
 ### 3. Usage
 Run the script manually to sync your books.

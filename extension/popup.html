@@ -92,6 +92,58 @@
     .log-debug { color: #9ca3af; }
 
     .hidden { display: none; }
+
+    .field-label {
+      display: block;
+      font-size: 13px;
+      font-weight: 500;
+      color: #374151;
+      margin-bottom: 6px;
+    }
+    #hc-key {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 8px;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      font-family: 'Menlo', 'Monaco', 'Courier New', monospace;
+      font-size: 12px;
+      margin-bottom: 8px;
+    }
+    #hc-key:focus {
+      outline: 2px solid #93c5fd;
+      border-color: #2563eb;
+    }
+    button.secondary {
+      background-color: white;
+      color: #1f2937;
+      border: 1px solid #d1d5db;
+      padding: 8px;
+      font-size: 13px;
+    }
+    button.secondary:hover {
+      background-color: #f3f4f6;
+    }
+    .hint {
+      font-size: 12px;
+      color: #6b7280;
+      margin: 8px 0 0 0;
+      line-height: 1.4;
+    }
+    .hint a, .link-button {
+      color: #2563eb;
+      cursor: pointer;
+      text-decoration: underline;
+    }
+    .link-button {
+      background: none;
+      border: none;
+      padding: 0;
+      width: auto;
+      font-size: 12px;
+      margin-left: 6px;
+    }
+    .link-button:hover { background: none; color: #1d4ed8; }
   </style>
 </head>
 <body>
@@ -108,10 +160,23 @@
       <span class="status-value disconnected" id="status-goodreads">Checking...</span>
     </div>
     <div class="status-item">
-      <span class="status-label">Hardcover Token</span>
-      <span class="status-value disconnected" id="status-hardcover">Checking...</span>
+      <span class="status-label">Hardcover API key</span>
+      <span>
+        <span class="status-value disconnected" id="status-hardcover">Checking...</span>
+        <button class="link-button hidden" id="btn-change-key" type="button">Change</button>
+      </span>
     </div>
   </div>
+
+  <form class="card hidden" id="key-card">
+    <label class="field-label" for="hc-key">Hardcover API key</label>
+    <input id="hc-key" type="password" placeholder="Paste your API key" autocomplete="off" spellcheck="false">
+    <button class="secondary" id="btn-save-key" type="submit">Save key</button>
+    <p class="hint">
+      Create one at <a id="link-api-keys">hardcover.app/account/api</a> and give it permission to read your
+      library and add books. It's stored only in this browser.
+    </p>
+  </form>
 
   <button id="btn-sync" disabled>Sync Now</button>
   
